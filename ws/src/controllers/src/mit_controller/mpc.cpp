@@ -119,6 +119,48 @@ void MPC::GetUBoundsMask(const std::array<bool, NUM_FEET> &contact,
   }
 }
 
+// The entries of A, B and D that GetA, GetB and GetC can make nonzero, for any yaw, inertia, foot positions, contacts
+// and friction coefficient. The QP solvers that use the pattern treat every other entry as zero.
+void MPC::GetSparsityPatterns(Eigen::Ref<AMatrixT> A, Eigen::Ref<BMatrixT> B, Eigen::Ref<CMatrixT> D) {
+  // A: identity, position from velocity, and the yaw rotation of the angular velocity (GetR)
+  A.setIdentity();
+  A.block<3, 3>(3, 9).diagonal().setOnes();
+  A.block<2, 2>(0, 6).setOnes();
+  A(2, 8) = 1.0;
+  B.setZero();
+  D.setZero();
+  for (unsigned int foot = 0; foot < NUM_FEET; foot++) {
+    // angular velocity: the world inverse inertia (a full 3x3) times the lever arm
+    B.block<3, 3>(6, foot * 3).setOnes();
+    // linear velocity: the forces over the mass
+    B.block<3, 3>(9, foot * 3).diagonal().setOnes();
+    // friction pyramid: |f_x| <= mu f_z in rows 0-1, |f_y| <= mu f_z in rows 2-3
+    D.block<2, 1>(NUM_POLY_CONST_PER_FOOT * foot, 3 * foot).setOnes();
+    D.block<2, 1>(NUM_POLY_CONST_PER_FOOT * foot + 2, 3 * foot + 1).setOnes();
+    D.block<4, 1>(NUM_POLY_CONST_PER_FOOT * foot, 3 * foot + 2).setOnes();
+  }
+}
+
+// Reports the first entry that is nonzero but outside the sparsity pattern, which the QP solver would treat as zero
+void MPC::CheckSparsityPattern(const char *matrix,
+                               int stage,
+                               const Eigen::Ref<const Eigen::MatrixXd> &values,
+                               const Eigen::Ref<const Eigen::MatrixXd> &pattern) {
+  if (!use_sparsity_ || sparsity_error_reported_) {
+    return;
+  }
+  for (Eigen::Index j = 0; j < values.cols(); j++) {
+    for (Eigen::Index i = 0; i < values.rows(); i++) {
+      if (values(i, j) != 0.0 && pattern(i, j) == 0.0) {
+        std::cerr << "MPC: " << matrix << "(" << i << ", " << j << ") = " << values(i, j) << " at stage " << stage
+                  << " is outside the sparsity pattern, the QP solver treats it as zero" << std::endl;
+        sparsity_error_reported_ = true;
+        return;
+      }
+    }
+  }
+}
+
 MPC::MPC(double alpha,
          const Eigen::Matrix<double, STATE_SIZE, 1> &state_weights,
          double mu,
@@ -153,7 +195,9 @@ MPC::MPC(double alpha,
       last_solve_succeeded_(false),
       stateOnes_(stateVecT::Ones()),
       inputOnes_(inputVecT::Ones()),
-      stateIdentity_(AMatrixT::Identity()) {
+      stateIdentity_(AMatrixT::Identity()),
+      use_sparsity_(false),
+      sparsity_error_reported_(false) {
   // Forces in units of the robot weight (HPIPM does not scale the QP itself). Fixed at construction, model adaptation
   // only changes the dynamics.
   if (scale_inputs) {
@@ -233,6 +277,18 @@ MPC::MPC(double alpha,
   ocp_qp_dims_set(solver_config_, ocp_dims_, PREDICTION_HORIZON, "nu", &zero);
   ocp_qp_dims_set(solver_config_, ocp_dims_, PREDICTION_HORIZON, "ng", &zero);
   ocp_qp_dims_set(solver_config_, ocp_dims_, PREDICTION_HORIZON, "nbu", &zero);
+  // OSQP, Clarabel and sparse ProxQP pass only the entries in the sparsity pattern to the solver. acados takes the
+  // pattern as given, so it has to cover every entry that can become nonzero, see GetSparsityPatterns.
+  use_sparsity_ = (solver == PARTIAL_CONDENSING_OSQP || solver == PARTIAL_CONDENSING_CLARABEL);
+#ifdef ACADOS_WITH_PROXQP
+  if (solver == PARTIAL_CONDENSING_PROXQP) {
+    use_sparsity_ = true;
+  }
+#endif
+  if (use_sparsity_) {
+    int with_sparsity = 1;
+    ocp_qp_dims_set(solver_config_, ocp_dims_, 0, "with_sparsity", &with_sparsity);
+  }
   // create qp in based on the dimensions
   qp_in_ = ocp_qp_in_create(ocp_dims_);
   // The friction pyramid rows are one-sided (D u <= 0): masking their lower side removes it from the QP
@@ -265,6 +321,26 @@ MPC::MPC(double alpha,
     ocp_qp_in_set(solver_config_, qp_in_, 0, const_cast<char *>("idxbxe"), idxbxe.data());
   }
   std::cout << "x0 as equality: " << (x0_as_equality ? "true" : "false") << std::endl;
+  MPC::GetSparsityPatterns(A_pattern_, B_pattern_, D_pattern_);
+  if (use_sparsity_) {
+    // Q and R are diagonal (the weight setters only change their diagonals), S is not used and C is zero
+    QMatrixT Q_pattern = QMatrixT::Identity();
+    RMatrixT R_pattern = RMatrixT::Identity();
+    Eigen::Matrix<double, INPUT_SIZE, STATE_SIZE, Eigen::ColMajor> S_pattern;
+    S_pattern.setZero();
+    for (int k = 0; k < PREDICTION_HORIZON; k++) {
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("A_sparsity"), A_pattern_.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("B_sparsity"), B_pattern_.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("D_sparsity"), D_pattern_.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("C_sparsity"), ZeroC_.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("Q_sparsity"), Q_pattern.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("R_sparsity"), R_pattern.data());
+      ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("S_sparsity"), S_pattern.data());
+    }
+    ocp_qp_in_set(solver_config_, qp_in_, PREDICTION_HORIZON, const_cast<char *>("Q_sparsity"), Q_pattern.data());
+    CheckSparsityPattern("D", 0, D_, D_pattern_);
+    std::cout << "Set the sparsity pattern of the QP" << std::endl;
+  }
 
   // create solver
   solver_dims_ = ocp_qp_xcond_solver_dims_create_from_ocp_qp_dims(solver_config_, ocp_dims_);
@@ -484,6 +560,7 @@ void MPC::SetFmax(double fmax) {
 void MPC::SetMu(double mu) {
   mu_ = mu;
   MPC::GetC(mu_, D_);
+  CheckSparsityPattern("D", 0, D_, D_pattern_);
   for (int k = 0; k < PREDICTION_HORIZON; k++) {
     ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("D"), D_.data());
   }
@@ -530,6 +607,8 @@ void MPC::GetWrenchSequence(WrenchSequence &wrench_sequence,
                 !model_update_,
                 force_scale_,
                 Bs_[k]);
+      CheckSparsityPattern("A", k, As_[k], A_pattern_);
+      CheckSparsityPattern("B", k, Bs_[k], B_pattern_);
       // TODO: clarify if this is nececarry or could be done once in constructor
       ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("A"), As_[k].data());
       ocp_qp_in_set(solver_config_, qp_in_, k, const_cast<char *>("B"), Bs_[k].data());

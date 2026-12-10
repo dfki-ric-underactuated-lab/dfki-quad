@@ -80,6 +80,12 @@ class MPC : public MPCInterface {
   stateVecT stateOnes_;
   inputVecT inputOnes_;
   AMatrixT stateIdentity_;
+  // OSQP, Clarabel and sparse ProxQP get the sparsity pattern of A, B and D, see GetSparsityPatterns
+  bool use_sparsity_;
+  bool sparsity_error_reported_;
+  AMatrixT A_pattern_;
+  BMatrixT B_pattern_;
+  CMatrixT D_pattern_;
 
   /**
    * Contains the solver planned to be used
@@ -126,6 +132,11 @@ class MPC : public MPCInterface {
                              double fmin,
                              Eigen::Ref<uBoundVecT> lb_mask,
                              Eigen::Ref<uBoundVecT> ub_mask);
+  static void GetSparsityPatterns(Eigen::Ref<AMatrixT> A, Eigen::Ref<BMatrixT> B, Eigen::Ref<CMatrixT> D);
+  void CheckSparsityPattern(const char *matrix,
+                            int stage,
+                            const Eigen::Ref<const Eigen::MatrixXd> &values,
+                            const Eigen::Ref<const Eigen::MatrixXd> &pattern);
 
  public:
   MPC(double alpha,
