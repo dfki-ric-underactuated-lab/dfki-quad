@@ -3,7 +3,6 @@
 #include <blasfeo.h>
 
 #include <iostream>
-#include <limits>
 
 #include "acados/ocp_qp/ocp_qp_full_condensing.h"
 #include "acados/utils/print.h"
@@ -717,13 +716,37 @@ void MPC::GetWrenchSequence(WrenchSequence &wrench_sequence,
   solver_information.acados_num_iter = reinterpret_cast<qp_info *>(qp_out_->misc)->num_iter;
   solver_information.acados_t_computed = reinterpret_cast<qp_info *>(qp_out_->misc)->t_computed;
 
+  // The objective value and acados' KKT residuals of the returned solution, for every solve and not only successful
+  // ones, so that all solvers can be judged by the same residuals. A non-finite solution gives NaN.
+  solver_information.qp_objective_value = 0.0;
+  int i, nux, ns;
+  int N = ocp_dims_->N;
+
+  // Sum over stages 0 to N
+  for (i = 0; i <= N; i++) {
+    nux = ocp_dims_->nx[i] + ocp_dims_->nu[i];
+    ns = ocp_dims_->ns[i];
+
+    // Calculate 0.5 * d.T H d
+    blasfeo_dsymv_l(nux, 0.5, &qp_in_->RSQrq[i], 0, 0, &qp_out_->ux[i], 0, 0.0, &qp_out_->ux[i], 0, &nv_temp_, 0);
+    solver_information.qp_objective_value += blasfeo_ddot(nux, &qp_out_->ux[i], 0, &nv_temp_, 0);
+
+    // slack QP objective value, compare to computation in cost modules;
+    // tmp_nv = 2 * z + Z .* slack;
+    blasfeo_dveccpsc(2 * ns, 2.0, &qp_out_->ux[i], nux, &nv_temp_, 0);
+    blasfeo_dvecmulacc(2 * ns, &qp_in_->Z[i], 0, &qp_out_->ux[i], nux, &nv_temp_, 0);
+    // qp_cost += .5 * (tmp_nv .* slack)
+    solver_information.qp_objective_value += 0.5 * blasfeo_ddot(2 * ns, &nv_temp_, 0, &qp_out_->ux[i], nux);
+    // Calculate g.T d
+    solver_information.qp_objective_value += blasfeo_ddot(nux, &qp_out_->ux[i], 0, &qp_in_->rqz[i], 0);
+
+    // Calculate gradient of slacks
+    solver_information.qp_objective_value += blasfeo_ddot(2 * ns, &qp_out_->ux[i], nux, &qp_in_->rqz[i], nux);
+  }
+  ocp_qp_inf_norm_residuals(ocp_dims_, qp_in_, qp_out_, solver_information.qp_residuals);
+
   solver_information.success = (acados_return == ACADOS_SUCCESS);
   last_solve_succeeded_ = solver_information.success;
-  // only a successful solve reports these
-  solver_information.qp_objective_value = std::numeric_limits<double>::quiet_NaN();
-  for (double &residual : solver_information.qp_residuals) {
-    residual = std::numeric_limits<double>::quiet_NaN();
-  }
 
   if (acados_return == ACADOS_SUCCESS) {
     // Some solver (including OSQP) might not check for NaN's, to not overwrite the last solution lets test the first
@@ -756,33 +779,6 @@ void MPC::GetWrenchSequence(WrenchSequence &wrench_sequence,
       state_prediction.angular_velocity[k] = state_prediction_raw[k].block<3, 1>(6, 0);
       state_prediction.linear_velocity[k] =(state_prediction.orientation[k] * base_link_to_com).cross(state_prediction.angular_velocity[k]) + state_prediction_raw[k].block<3, 1>(9, 0);
     }
-    // Get objective value
-    solver_information.qp_objective_value = 0.0;
-    int i, nux, ns;
-    int N = ocp_dims_->N;
-
-    // Sum over stages 0 to N
-    for (i = 0; i <= N; i++) {
-      nux = ocp_dims_->nx[i] + ocp_dims_->nu[i];
-      ns = ocp_dims_->ns[i];
-
-      // Calculate 0.5 * d.T H d
-      blasfeo_dsymv_l(nux, 0.5, &qp_in_->RSQrq[i], 0, 0, &qp_out_->ux[i], 0, 0.0, &qp_out_->ux[i], 0, &nv_temp_, 0);
-      solver_information.qp_objective_value += blasfeo_ddot(nux, &qp_out_->ux[i], 0, &nv_temp_, 0);
-
-      // slack QP objective value, compare to computation in cost modules;
-      // tmp_nv = 2 * z + Z .* slack;
-      blasfeo_dveccpsc(2 * ns, 2.0, &qp_out_->ux[i], nux, &nv_temp_, 0);
-      blasfeo_dvecmulacc(2 * ns, &qp_in_->Z[i], 0, &qp_out_->ux[i], nux, &nv_temp_, 0);
-      // qp_cost += .5 * (tmp_nv .* slack)
-      solver_information.qp_objective_value += 0.5 * blasfeo_ddot(2 * ns, &nv_temp_, 0, &qp_out_->ux[i], nux);
-      // Calculate g.T d
-      solver_information.qp_objective_value += blasfeo_ddot(nux, &qp_out_->ux[i], 0, &qp_in_->rqz[i], 0);
-
-      // Calculate gradient of slacks
-      solver_information.qp_objective_value += blasfeo_ddot(2 * ns, &qp_out_->ux[i], nux, &qp_in_->rqz[i], nux);
-    }
-    ocp_qp_inf_norm_residuals(ocp_dims_, qp_in_, qp_out_, solver_information.qp_residuals);
   }
   model_update_ = false;
 }
