@@ -579,6 +579,8 @@ MITController::MITController(const std::string &nodeName)
 #endif
   } else if (mpc_solver_name == "FULL_CONDENSING_HPIPM") {
     mpc_solver = FULL_CONDENSING_HPIPM;
+  } else if (mpc_solver_name == "PARTIAL_CONDENSING_DAQP") {
+    mpc_solver = PARTIAL_CONDENSING_DAQP;
   } else if (mpc_solver_name == "FULL_CONDENSING_DAQP") {
     mpc_solver = FULL_CONDENSING_DAQP;
   } else if (mpc_solver_name == "FULL_CONDENSING_QPOASES") {

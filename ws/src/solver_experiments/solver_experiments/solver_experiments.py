@@ -656,6 +656,10 @@ def main(args=None):
         wbc_solvers = [wbc_solvers[0]]
         wbc_scenes = [wbc_scenes[0]]
         mpc_solvers = ["FULL_CONDENSING_DAQP"]
+    elif preset == 'mpc_daqp_sparse':
+        wbc_solvers = [wbc_solvers[0]]
+        wbc_scenes = [wbc_scenes[0]]
+        mpc_solvers = ["PARTIAL_CONDENSING_DAQP"]
     elif preset == 'mpc_osqp':
         wbc_solvers = [wbc_solvers[0]]
         wbc_scenes = [wbc_scenes[0]]
