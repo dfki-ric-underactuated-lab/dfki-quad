@@ -81,6 +81,9 @@ MITController::MITController(const std::string &nodeName)
   this->declare_parameter<int>("mpc_warm_start", 1);
   this->declare_parameter<double>("mpc_solver_tolerances", -1.0);
   this->declare_parameter<std::string>("mpc_osqp_linsys_solver", "direct");  // direct | indirect
+  // OSQP: polish the ADMM solution by solving for the guessed active set. mpc_solver_tolerances rely on it; without it
+  // OSQP often reaches the iteration limit at tight tolerances.
+  this->declare_parameter<bool>("mpc_osqp_polishing", true);
   // Clarabel accuracy preset: NONE | REDUCED_ACCURACY | FULL_ACCURACY. NONE sets no preset, so Clarabel keeps its
   // default tolerances, overridden by mpc_solver_tolerances (if > 0). A preset has priority over mpc_solver_tolerances.
   this->declare_parameter<std::string>("mpc_clarabel_mode", "NONE");
@@ -621,6 +624,7 @@ MITController::MITController(const std::string &nodeName)
                                this->get_parameter("mpc_warm_start").as_int(),
                                this->get_parameter("mpc_solver_tolerances").as_double(),
                                this->get_parameter("mpc_osqp_linsys_solver").as_string(),
+                               this->get_parameter("mpc_osqp_polishing").as_bool(),
                                this->get_parameter("mpc_clarabel_mode").as_string(),
                                this->get_parameter("mpc_clarabel_iter_ref_max_iter").as_int(),
                                this->get_parameter("mpc_clarabel_equilibrate").as_bool(),

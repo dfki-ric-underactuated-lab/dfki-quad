@@ -141,6 +141,7 @@ class MPC : public MPCInterface {
       int warm_start,
       double solver_tolerances,
       std::string osqp_linsys_solver,
+      bool osqp_polishing,
       std::string clarabel_mode,
       int clarabel_iter_ref_max_iter,
       bool clarabel_equilibrate,

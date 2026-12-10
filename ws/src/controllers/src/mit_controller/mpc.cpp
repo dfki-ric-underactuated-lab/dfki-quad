@@ -132,6 +132,7 @@ MPC::MPC(double alpha,
          int warm_start,
          double solver_tolerances,
          std::string osqp_linsys_solver,
+         bool osqp_polishing,
          std::string clarabel_mode,
          int clarabel_iter_ref_max_iter,
          bool clarabel_equilibrate,
@@ -286,29 +287,14 @@ MPC::MPC(double alpha,
                                  (void *)hpipm_mode.c_str());
   }
   if (solver == PARTIAL_CONDENSING_CLARABEL) {
+    // The clarabel_mode preset is set after the tolerances, see below
     assert(clarabel_mode == "NONE" or clarabel_mode == "REDUCED_ACCURACY" or clarabel_mode == "FULL_ACCURACY");
-    // NONE sets no preset: Clarabel keeps its default tolerances, overridden by solver_tolerances (if > 0). A preset
-    // has priority over solver_tolerances.
-    if (clarabel_mode == "NONE") {
-      std::cout << "Set no clarabel mode" << std::endl;
-    } else {
-      std::cout << "Set clarabel mode to " << clarabel_mode.c_str() << std::endl;
-      ocp_qp_xcond_solver_opts_set(solver_config_,
-                                   reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_),
-                                   "clarabel_mode",
-                                   (void *)clarabel_mode.c_str());
-    }
-    // Constraint sides at +-POS_UNBOUND are dropped instead of being passed as rows. The threshold is below
-    // POS_UNBOUND so that bounds shifted by partial condensing still count as unbounded.
-    double inf_bound = 0.1 * POS_UNBOUND;
-    ocp_qp_xcond_solver_opts_set(
-        solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_inf_bound", &inf_bound);
     std::cout << "Set clarabel iterative refinement max iter to " << clarabel_iter_ref_max_iter << ", equilibration "
               << (clarabel_equilibrate ? "on" : "off") << ", max step fraction " << clarabel_max_step_fraction
               << std::endl;
     ocp_qp_xcond_solver_opts_set(solver_config_,
                                  reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_),
-                                 "clarabel_iter_ref_max_iter",
+                                 "clarabel_iterative_refinement_max_iter",
                                  &clarabel_iter_ref_max_iter);
     int equilibrate = clarabel_equilibrate ? 1 : 0;
     ocp_qp_xcond_solver_opts_set(solver_config_,
@@ -335,14 +321,16 @@ MPC::MPC(double alpha,
   (void)proxqp_dense_backend;
 #endif
   if (solver == PARTIAL_CONDENSING_OSQP) {
+    // Polishing is set after the tolerances, see below
+    assert(osqp_linsys_solver == "direct" or osqp_linsys_solver == "indirect");
     std::cout << "Set osqp linear system solver to " << osqp_linsys_solver.c_str() << std::endl;
-    ocp_qp_xcond_solver_opts_set(solver_config_,
-                                 reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_),
-                                 "osqp_linsys_solver",
-                                 (void *)osqp_linsys_solver.c_str());
-    int polish = 0;
+    // OSQP's osqp_linsys_solver_type: 1 direct (QDLDL), 2 indirect
+    int linsys_solver = 1;
+    if (osqp_linsys_solver == "indirect") {
+      linsys_solver = 2;
+    }
     ocp_qp_xcond_solver_opts_set(
-        solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "osqp_polish", &polish);
+        solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "osqp_linsys_solver", &linsys_solver);
   }
 
   // HPIPM's warm start 1 only keeps the primal solution, which acados zeroes before every solve, 2 also keeps multipliers
@@ -353,20 +341,57 @@ MPC::MPC(double alpha,
   }
   std::cout << "Set qp solver warm start to " << warm_start_ << std::endl;
 
-  // Set all tolerances
+  // Set all tolerances. acados maps them to the stopping test of each solver. Only HPIPM gets tol_dual_gap: OSQP,
+  // Clarabel, qpOASES and DAQP do not take it, and ProxQP gets the same duality gap check from tol_comp.
   if (solver_tolerances > 0.0) {
     for (auto tol_name : {"tol_dual_gap", "tol_eq", "tol_stat", "tol_ineq", "tol_comp"}) {
-#ifdef ACADOS_WITH_PROXQP
-      if ((solver == PARTIAL_CONDENSING_PROXQP || solver == FULL_CONDENSING_PROXQP)
-          && std::string(tol_name) == "tol_dual_gap") {
-        std::cout << "Skip tolerance " << tol_name << ", not interfaced by ProxQP" << std::endl;
+      if (std::string(tol_name) == "tol_dual_gap" && solver != PARTIAL_CONDENSING_HPIPM
+          && solver != FULL_CONDENSING_HPIPM) {
+        std::cout << "Skip tolerance " << tol_name << ", only HPIPM takes it" << std::endl;
         continue;
       }
-#endif
       std::cout << "Set tolerance " << tol_name << " to " << solver_tolerances << std::endl;
       ocp_qp_xcond_solver_opts_set(
           solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), tol_name, &solver_tolerances);
     }
+  }
+  // A Clarabel preset has priority over solver_tolerances, so it comes after them. The values are those of the
+  // former acados option clarabel_mode: REDUCED_ACCURACY are Clarabel's reduced tolerances, FULL_ACCURACY its defaults.
+  // NONE keeps Clarabel's defaults, overridden by solver_tolerances (if > 0).
+  if (solver == PARTIAL_CONDENSING_CLARABEL) {
+    if (clarabel_mode == "NONE") {
+      std::cout << "Set no clarabel mode" << std::endl;
+    } else {
+      double tol_gap_abs = 1e-8;
+      double tol_gap_rel = 1e-8;
+      double tol_feas = 1e-8;
+      double tol_ktratio = 1e-6;
+      if (clarabel_mode == "REDUCED_ACCURACY") {
+        tol_gap_abs = 5e-5;
+        tol_gap_rel = 5e-5;
+        tol_feas = 1e-4;
+        tol_ktratio = 1e-4;
+      }
+      std::cout << "Set clarabel mode to " << clarabel_mode.c_str() << std::endl;
+      ocp_qp_xcond_solver_opts_set(
+          solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_tol_gap_abs", &tol_gap_abs);
+      ocp_qp_xcond_solver_opts_set(
+          solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_tol_gap_rel", &tol_gap_rel);
+      ocp_qp_xcond_solver_opts_set(
+          solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_tol_feas", &tol_feas);
+      ocp_qp_xcond_solver_opts_set(
+          solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_tol_ktratio", &tol_ktratio);
+    }
+  }
+  // The tolerances switch OSQP's polishing on for tolerances <= 1e-3 (they rely on it), the last setting counts
+  if (solver == PARTIAL_CONDENSING_OSQP) {
+    int polishing = 0;
+    if (osqp_polishing) {
+      polishing = 1;
+    }
+    std::cout << "Set osqp polishing to " << polishing << std::endl;
+    ocp_qp_xcond_solver_opts_set(
+        solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "osqp_polishing", &polishing);
   }
   // Set max iter high to reach requested tolerance
   int max_iter = 1000;

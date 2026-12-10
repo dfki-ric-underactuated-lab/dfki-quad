@@ -5,7 +5,6 @@ import subprocess
 import threading
 import time
 from math import radians
-import platform
 import rclpy
 import rclpy.parameter
 import rosbag2_py
@@ -631,9 +630,8 @@ def main(args=None):
         "FULL_CONDENSING_HPIPM",
     ]
     mpc_hpipm_modes = ["SPEED", "SPEED_ABS", "BALANCE", "ROBUST"]
-    mpc_osqp_linsys_modes = ["qdldl", "mkl pardiso"]
-    if platform.processor() == "aarch64":
-        mpc_osqp_linsys_modes = ["qdldl"]
+    # acados builds OSQP with its builtin algebra, whose only linear system solver is the direct one (QDLDL)
+    mpc_osqp_linsys_modes = ["direct"]
     mpc_condensed_sizes = range(solver_experiments_node.get_parameter("mpc_prediction_horizon").get_parameter_value().integer_value, 0, -1)
     wbc_solvers = ["EiquadprogSolver", "ProxQPSolver", "QPOasesSolver", "HPIPMSolver"]
     wbc_scenes = ["AccelerationSceneReducedTSID", "AccelerationSceneTSID"]
