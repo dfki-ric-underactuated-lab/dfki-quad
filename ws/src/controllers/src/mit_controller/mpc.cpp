@@ -458,7 +458,8 @@ MPC::MPC(double alpha,
           solver_config_, reinterpret_cast<ocp_qp_xcond_solver_opts *>(solver_opts_), "clarabel_tol_ktratio", &tol_ktratio);
     }
   }
-  // The tolerances switch OSQP's polishing on for tolerances <= 1e-3 (they rely on it), the last setting counts
+  // acados switches OSQP's polishing on for tolerances <= 1e-3; mpc_osqp_polishing is set after the tolerances, so it
+  // decides
   if (solver == PARTIAL_CONDENSING_OSQP) {
     int polishing = 0;
     if (osqp_polishing) {
